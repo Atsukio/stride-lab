@@ -55,4 +55,21 @@ class FramingTest {
 
     @Test
     fun tooDark() = assertTrue(Framing.check(pose(), brightness = 20).message.contains("dark"))
+
+    // Poses are normalised, so the same pixels give a different raw ratio in each frame shape.
+    @Test
+    fun portraitFrameDoesNotInflateAnAngledRunner() {
+        // Trunk 0.2625 of the height; a true ratio of 0.36 in a 9:16 frame (aspect 0.5625).
+        val advice = Framing.check(pose(shoulderSpread = 0.36f * 0.2625f / 0.5625f), 120, aspect = 0.5625f)
+        assertTrue(advice.good)
+        assertTrue(advice.message.contains("side"))
+    }
+
+    @Test
+    fun landscapeFrameDoesNotHideARearRunner() {
+        // A true ratio of 0.73 in a 16:9 frame reads only about 0.41 unless the aspect is applied.
+        val advice = Framing.check(pose(shoulderSpread = 0.73f * 0.2625f / 1.78f), 120, aspect = 1.78f)
+        assertTrue(advice.good)
+        assertTrue(advice.message.contains("rear"))
+    }
 }

@@ -23,6 +23,12 @@ internal class SyntheticRearRunner(
     val swayDeg: Double = 3.0,
     val fromFront: Boolean = false,
     val fps: Float = 60f,
+    /** Distance between the shoulders in pixels; the hips are always 90 px apart. */
+    val shoulderPx: Double = 220.0,
+    /** How high the right foot lifts in the swing; 0 keeps that heel on the belt, so it never registers a landing. */
+    val liftRightPx: Double = 150.0,
+    /** The first this many seconds run at half pace, as when a runner is still settling into the treadmill. */
+    val slowStartSeconds: Double = 0.0,
 ) {
     private val width = 1920
     private val height = 1080
@@ -33,7 +39,9 @@ internal class SyntheticRearRunner(
     private val stanceFraction = 0.35
 
     fun track(seconds: Double): PoseTrack =
-        PoseTrack(fps, width, height, (0 until (seconds * fps).toInt()).map { frame(it / fps.toDouble()) })
+        PoseTrack(fps, width, height, (0 until (seconds * fps).toInt()).map { frame(warp(it / fps.toDouble())) })
+
+    private fun warp(t: Double) = if (t < slowStartSeconds) t * 0.5 else t - slowStartSeconds / 2
 
     private fun frame(t: Double): FramePose {
         val stride = 2 * 60.0 / cadence
@@ -57,8 +65,8 @@ internal class SyntheticRearRunner(
 
         val sway = Math.toRadians(swayDeg * sin(2 * PI * t / stride))
         val shoulders = centre + Vec2(300 * sin(sway), -300 * cos(sway))
-        points[Landmark.LEFT_SHOULDER] = shoulders + Vec2(-110.0, 0.0)
-        points[Landmark.RIGHT_SHOULDER] = shoulders + Vec2(110.0, 0.0)
+        points[Landmark.LEFT_SHOULDER] = shoulders + Vec2(-shoulderPx / 2, 0.0)
+        points[Landmark.RIGHT_SHOULDER] = shoulders + Vec2(shoulderPx / 2, 0.0)
         points[Landmark.NOSE] = shoulders + Vec2(0.0, -100.0)
         points[Landmark.LEFT_EAR] = shoulders + Vec2(-20.0, -105.0)
         points[Landmark.RIGHT_EAR] = shoulders + Vec2(20.0, -105.0)
@@ -71,7 +79,7 @@ internal class SyntheticRearRunner(
             val out = if (left) -1.0 else 1.0
             val hip = if (left) leftHip else rightHip
             val q = if (left) leftStance else rightStance
-            val lift = if (q != null) 0.0 else liftPx * sin(PI * swing(if (left) 0.0 else 0.5))
+            val lift = if (q != null) 0.0 else (if (left) liftPx else liftRightPx) * sin(PI * swing(if (left) 0.0 else 0.5))
             val ankle = Vec2(960.0 + out * stepWidthPx / 2, groundY - lift)
             val kneeIn = if (left) kneeInLeftDeg else kneeInRightDeg
             // Pushing the knee off the hip-to-ankle line by d bends the leg through 2·atan(d / half the line).
@@ -127,6 +135,42 @@ class FrontalAnalyzerTest {
         assertTrue("landings should alternate", f.leftContacts.zipWithNext().all { (a, b) -> a != b })
         assertTrue(warnings.any { it.contains("new") })
         assertTrue("no doubt about the view: $warnings", warnings.none { it.contains("left and right") })
+    }
+
+    @Test
+    fun warnsWhenTheCameraIsNotSquareOn() {
+        // 170 px over a 300 px trunk reads about 0.57: still routed here, but below the square-on mark.
+        val (_, warnings) = analyse(SyntheticRearRunner(shoulderPx = 170.0))
+        assertTrue("warnings were $warnings", warnings.any { it.contains("square on") })
+        assertTrue(analyse(SyntheticRearRunner()).second.none { it.contains("square on") })
+    }
+
+    @Test
+    fun aLegWithNoLandingsIsLeftOutOfTheAverage() {
+        val f = analyse(SyntheticRearRunner(liftRightPx = 0.0)).first.frontal!!
+        assertNull(f.pelvicDropRightDeg)
+        assertEquals(f.pelvicDropLeftDeg!!, f.pelvicDropDeg!!, 1e-9)
+    }
+
+    @Test
+    fun measuresTheSteadyPartWhenThePaceChanges() {
+        val (m, warnings) = analyse(SyntheticRearRunner(slowStartSeconds = 3.0), seconds = 14.0)
+        assertTrue("warnings were $warnings", warnings.any { it.contains("steady part") })
+        assertEquals(170.0, m.cadenceSpm!!, 3.0)
+    }
+
+    @Test
+    fun failsWhenNoLandingsCanBeFound() {
+        val clean = SyntheticRearRunner().track(12.0)
+        val heels = listOf(Landmark.LEFT_HEEL, Landmark.RIGHT_HEEL)
+        val blind = PoseTrack(
+            clean.fps, clean.width, clean.height,
+            clean.frames.map { p ->
+                p!!
+                FramePose(p.x.copyOf().also { x -> heels.forEach { x[it] = Float.NaN } }, p.y.copyOf().also { y -> heels.forEach { y[it] = Float.NaN } }, p.visibility)
+            },
+        )
+        assertTrue(GaitAnalyzer.analyze(blind, heightCm) is GaitResult.Failure)
     }
 
     @Test

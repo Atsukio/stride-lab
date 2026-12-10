@@ -50,6 +50,45 @@ class FocusPlanTest {
         assertTrue(progress.finished)
     }
 
+    private fun rearMetrics(dropDeg: Double) = GaitMetrics(
+        cadenceSpm = 172.0, overstrideCm = null, overstrideLegRatio = null, shinAngleDeg = null,
+        kneeFlexionAtContactDeg = null, peakStanceKneeFlexionDeg = null, verticalOscillationCm = null,
+        trunkLeanDeg = null, elbowAngleDeg = null, overstrideAsymmetryCm = null, stepCount = 20, contactFrames = emptyList(),
+        view = CameraView.REAR,
+        frontal = FrontalMetrics(
+            pelvicDropDeg = dropDeg, pelvicDropLeftDeg = dropDeg, pelvicDropRightDeg = dropDeg,
+            kneeInwardDeg = 3.0, kneeInwardLeftDeg = 3.0, kneeInwardRightDeg = 3.0, stepWidthCm = 8.0, trunkSwayDeg = 3.0,
+        ),
+    )
+
+    @Test
+    fun aNewerClipFromAnotherViewDoesNotHideTheLastCheckIn() {
+        val hipPlan = FocusPlan(topic = "Hip drop", startedAt = 1_000 * day)
+        val clips = listOf(
+            PlanClip(hipPlan.startedAt + 2 * day, rearMetrics(4.0), 10.0),
+            // Side-on: can't measure hip drop, so it isn't a check-in for this plan.
+            PlanClip(hipPlan.startedAt + 4 * day, metrics(8.0, 0.09), 10.0),
+        )
+        val progress = PlanTracker.progress(hipPlan, hipPlan.startedAt + 5 * day, clips)
+        assertEquals(1, progress.checkIns)
+        assertEquals("Hip drop", progress.latest?.topic)
+        assertEquals(FeedbackStatus.GOOD, progress.latest!!.status)
+        assertTrue(progress.reachedGoal)
+    }
+
+    @Test
+    fun aTopicBothViewsMeasureCountsEveryClip() {
+        val cadencePlan = FocusPlan(topic = "Cadence", startedAt = 1_000 * day)
+        val clips = listOf(
+            PlanClip(cadencePlan.startedAt + 2 * day, metrics(8.0, 0.09), 10.0),
+            PlanClip(cadencePlan.startedAt + 4 * day, rearMetrics(4.0), 10.0),
+        )
+        val progress = PlanTracker.progress(cadencePlan, cadencePlan.startedAt + 5 * day, clips)
+        assertEquals(2, progress.checkIns)
+        assertEquals("Cadence", progress.latest?.topic)
+        assertEquals("172", progress.latest!!.value.filter { it.isDigit() }.take(3))
+    }
+
     @Test
     fun finishesWhenTheTimeIsUp() {
         val progress = PlanTracker.progress(plan, plan.startedAt + 22 * day, emptyList())

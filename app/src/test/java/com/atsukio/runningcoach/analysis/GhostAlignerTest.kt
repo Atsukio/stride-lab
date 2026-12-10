@@ -48,6 +48,60 @@ class GhostAlignerTest {
         assertTrue("nose should be in front of the hips", pose.x[Landmark.NOSE] > hipX)
     }
 
+    private fun rear(track: PoseTrack): GaitMetrics = (GaitAnalyzer.analyze(track, 175.0) as GaitResult.Success).metrics
+
+    /** The same track with the nose moved sideways, so [GhostAligner.facing] reads it as facing that way. */
+    private fun noseShifted(track: PoseTrack, dx: Float) = PoseTrack(
+        track.fps, track.width, track.height,
+        track.frames.map { pose ->
+            pose?.let { p -> FramePose(p.x.copyOf().also { it[Landmark.NOSE] += dx }, p.y, p.visibility) }
+        },
+    )
+
+    @Test
+    fun aRearClipIsNeverMirroredWhenMirroringIsOff() {
+        val base = SyntheticRearRunner().track(12.0)
+        val contacts = rear(base).contactFrames
+        val current = noseShifted(base, 0.05f)
+        val earlier = noseShifted(base, -0.05f)
+        val frame = contacts[2] + 3
+
+        // The nose can't tell which way a runner seen from behind faces, so a stray reading would flip the ghost.
+        val flipped = GhostAligner.create(current, contacts, earlier, contacts)!!.frameAt(frame)!!
+        assertTrue(flipped.x[Landmark.LEFT_HIP] > flipped.x[Landmark.RIGHT_HIP])
+
+        val pose = GhostAligner.create(current, contacts, earlier, contacts, allowMirror = false)!!.frameAt(frame)!!
+        assertTrue("left hip should stay on the left", pose.x[Landmark.LEFT_HIP] < pose.x[Landmark.RIGHT_HIP])
+    }
+
+    @Test
+    fun aRearGhostStandsOnTheSameFootAsTheCurrentRunner() {
+        val current = SyntheticRearRunner().track(12.0)
+        val currentMetrics = rear(current)
+        val currentLeft = currentMetrics.frontal!!.leftContacts
+        // A shorter earlier clip that starts part-way through a stride, so its first landing is the other foot
+        // and it has to loop to cover the current clip.
+        val (earlier, earlierMetrics) = (10..80 step 5).asSequence()
+            .map { drop -> PoseTrack(current.fps, current.width, current.height, current.frames.drop(drop).take(420)) }
+            .map { it to rear(it) }
+            .first { (_, m) -> m.frontal!!.leftContacts.first() != currentLeft.first() }
+        val ghost = GhostAligner.create(
+            current, currentMetrics.contactFrames, earlier, earlierMetrics.contactFrames,
+            allowMirror = false, currentLeft = currentLeft, previousLeft = earlierMetrics.frontal!!.leftContacts,
+        )!!
+
+        val contacts = currentMetrics.contactFrames
+        for (i in 0 until contacts.size - 1) {
+            val frame = contacts[i] + 3
+            val cur = current.frames.getOrNull(frame) ?: continue
+            val pose = ghost.frameAt(frame) ?: continue
+            // Just after a landing only the landing foot is on the belt, and it is the lower ankle in the image.
+            val curLeftDown = cur.y[Landmark.LEFT_ANKLE] > cur.y[Landmark.RIGHT_ANKLE]
+            val ghostLeftDown = pose.y[Landmark.LEFT_ANKLE] > pose.y[Landmark.RIGHT_ANKLE]
+            assertEquals("landing $i", curLeftDown, ghostLeftDown)
+        }
+    }
+
     @Test
     fun givesNoGhostWithoutEnoughLandings() {
         val track = SyntheticRunner().track(12.0)
