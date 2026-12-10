@@ -45,6 +45,7 @@ internal class CodecFrameSource(
     private val lastWanted: Int = Int.MAX_VALUE,
     /** Called with every frame's position and presentation time, wanted or not. */
     private val onFrameTime: (index: Int, timeUs: Long) -> Unit = { _, _ -> },
+    private val stats: PipelineStats? = null,
 ) : FrameSource {
     override val name = "codec"
 
@@ -75,6 +76,7 @@ internal class CodecFrameSource(
             var frameIndex = 0
             while (true) {
                 currentCoroutineContext().ensureActive()
+                val decodeStart = System.nanoTime()
                 if (!inputDone) {
                     val inIndex = decoder.dequeueInputBuffer(TIMEOUT_US)
                     if (inIndex >= 0) {
@@ -89,6 +91,7 @@ internal class CodecFrameSource(
                     }
                 }
                 val outIndex = decoder.dequeueOutputBuffer(info, TIMEOUT_US)
+                stats?.decodeNs?.addAndGet(System.nanoTime() - decodeStart)
                 if (outIndex < 0) {
                     // Some decoders never signal the end; stop once they've gone quiet.
                     if (inputDone && ++idleAfterInput > MAX_IDLE_POLLS) break
@@ -101,13 +104,21 @@ internal class CodecFrameSource(
                 var bitmap: Bitmap? = null
                 if (info.size > 0) {
                     index = frameIndex++
+                    stats?.decoded?.incrementAndGet()
                     onFrameTime(index, timestampUs)
                     // Skipped frames never leave the decoder, which keeps a partial pass cheap.
-                    if (wanted(index)) bitmap = decoder.getOutputImage(outIndex)?.use(converter::toBitmap)
+                    if (wanted(index)) {
+                        val convertStart = System.nanoTime()
+                        bitmap = decoder.getOutputImage(outIndex)?.use(converter::toBitmap)
+                        stats?.convertNs?.addAndGet(System.nanoTime() - convertStart)
+                        stats?.converted?.incrementAndGet()
+                    }
                 }
                 decoder.releaseOutputBuffer(outIndex, false)
                 if (bitmap != null) {
+                    val emitStart = System.nanoTime()
                     emit(DecodedFrame(bitmap, timestampUs, index))
+                    stats?.blockedNs?.addAndGet(System.nanoTime() - emitStart)
                     if (++emitted >= limit) break
                 }
                 if (end || index >= lastWanted) break

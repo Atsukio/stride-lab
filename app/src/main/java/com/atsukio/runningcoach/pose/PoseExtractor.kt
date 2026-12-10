@@ -71,7 +71,16 @@ private fun captureFps(playbackFps: Float, slowMotionFps: Float?) =
  * Runs MediaPipe pose detection on every frame of a video, entirely on the device. Frames are decoded
  * on one thread while the previous frames are being detected on another.
  */
-class PoseExtractor(private val context: Context, private val useGpu: Boolean = true) {
+class PoseExtractor(
+    private val context: Context,
+    private val useGpu: Boolean = true,
+) {
+    /** Where the last [extract] spent its time; for the log and benchmarks. */
+    @Volatile
+    internal var lastStats: String? = null
+        private set
+    private var stats = PipelineStats()
+
 
     /**
      * The pose track, plus any problems live analysis had (shown to the runner so they can turn it off)
@@ -102,6 +111,7 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                 if (track != null) return@withContext Extraction(track, usedLive = true, problems)
             }
             val started = SystemClock.elapsedRealtime()
+            stats = PipelineStats()
             val fast = try {
                 detectFromCodec(video, info, onProgress).takeIf { it.poses.isNotEmpty() }
             } catch (e: CancellationException) {
@@ -136,6 +146,8 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                 }
             }
             val seconds = (SystemClock.elapsedRealtime() - started) / 1000f
+            lastStats = stats.summary(seconds.toDouble())
+            Log.i(TAG, "Pipeline: $lastStats")
             Log.i(
                 TAG,
                 "Analysed ${frames.size} frames in %.1f s (%.0f fps), detected ${result.poses.size} using ${result.source}, frames per detector: ${result.workers}; runner missing in ${frames.count { it == null }}"
@@ -241,6 +253,7 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                 wanted = wanted,
                 lastWanted = lastWanted,
                 onFrameTime = { index, timeUs -> if (recordTimes && index == times.size) times += timeUs },
+                stats = stats,
             )
 
         if (info.playbackFps < TWO_PASS_MIN_FPS || info.frameCount < TWO_PASS_MIN_FRAMES) {
@@ -309,12 +322,18 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                                 // A detector that couldn't get the GPU sits out if another one did.
                                 if (!landmarker.usingGpu && onGpu.awaitAll().any { it }) return@withContext "CPU skipped"
                                 var handled = 0
-                                for (frame in decoded) {
+                                while (true) {
+                                    val waitStart = System.nanoTime()
+                                    val frame = decoded.receiveCatching().getOrNull() ?: break
+                                    val detectStart = System.nanoTime()
+                                    stats.idleNs.addAndGet(detectStart - waitStart)
                                     val pose = try {
                                         landmarker.detect(frame.bitmap)
                                     } finally {
                                         frame.bitmap.recycle()
                                     }
+                                    stats.detectNs.addAndGet(System.nanoTime() - detectStart)
+                                    stats.detected.incrementAndGet()
                                     synchronized(results) { results[frame.index] = pose }
                                     handled++
                                     onProgress(min(1f, done.incrementAndGet().toFloat() / max(1, expected)))
@@ -339,7 +358,21 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
      * Two detectors overlap one frame's upload and read-back with another's work, on the GPU or the CPU,
      * when there are cores to spare beside the decoder.
      */
-    private fun workerCount() = if (Runtime.getRuntime().availableProcessors() >= 6) 2 else 1
+    /** Detectors to run side by side; set only by the pipeline benchmark. */
+    @Volatile internal var workersOverride: Int? = null
+
+    // Each detect call costs ~100 ms on the Pixel 10 Pro XL however many run at once, so more detectors finish
+    // sooner with identical poses: 4 instead of 2 cut a clip's analysis by about 40%; a 5th added nothing.
+    // Shrinking frames below 720 px saved little and moved cadence by up to 50 spm.
+    private fun workerCount(): Int {
+        workersOverride?.let { return it }
+        val cores = Runtime.getRuntime().availableProcessors()
+        return when {
+            cores >= 8 -> 4
+            cores >= 6 -> 2
+            else -> 1
+        }
+    }
 
     private fun readInfo(r: MediaMetadataRetriever): VideoInfo {
         fun meta(key: Int) = r.extractMetadata(key)

@@ -46,33 +46,64 @@ internal object Yuv {
         val uprightH = if (sideways) frame.width else frame.height
         val lastX = frame.width - 1
         val lastY = frame.height - 1
-        var i = 0
+        // Each output pixel's source row depends on only one of the output row or column, and its source
+        // column on the other, so every index is worked out once per row and once per column instead of per
+        // pixel: this was the slowest step of an analysis (about 40 ms a frame on a Pixel 10 Pro XL).
+        val rowY = IntArray(out.height)
+        val rowC = IntArray(out.height)
+        val colY = IntArray(out.width)
+        val colC = IntArray(out.width)
         for (oy in 0 until out.height) {
             val v = min(uprightH - 1, ((oy + 0.5f) * uprightH / out.height).toInt())
+            when (rotation) {
+                90 -> { rowY[oy] = column(frame, v); rowC[oy] = chromaColumn(frame, v) }
+                180 -> { rowY[oy] = row(frame, lastY - v); rowC[oy] = chromaRow(frame, lastY - v) }
+                270 -> { rowY[oy] = column(frame, lastX - v); rowC[oy] = chromaColumn(frame, lastX - v) }
+                else -> { rowY[oy] = row(frame, v); rowC[oy] = chromaRow(frame, v) }
+            }
+        }
+        for (ox in 0 until out.width) {
+            val u = min(uprightW - 1, ((ox + 0.5f) * uprightW / out.width).toInt())
+            when (rotation) {
+                90 -> { colY[ox] = row(frame, lastY - u); colC[ox] = chromaRow(frame, lastY - u) }
+                180 -> { colY[ox] = column(frame, lastX - u); colC[ox] = chromaColumn(frame, lastX - u) }
+                270 -> { colY[ox] = row(frame, u); colC[ox] = chromaRow(frame, u) }
+                else -> { colY[ox] = column(frame, u); colC[ox] = chromaColumn(frame, u) }
+            }
+        }
+        val y = frame.y
+        val cbPlane = frame.u
+        val crPlane = frame.v
+        var i = 0
+        for (oy in 0 until out.height) {
+            val ry = rowY[oy]
+            val rc = rowC[oy]
             for (ox in 0 until out.width) {
-                val u = min(uprightW - 1, ((ox + 0.5f) * uprightW / out.width).toInt())
-                val sx: Int
-                val sy: Int
-                when (rotation) {
-                    90 -> { sx = v; sy = lastY - u }
-                    180 -> { sx = lastX - u; sy = lastY - v }
-                    270 -> { sx = lastX - v; sy = u }
-                    else -> { sx = u; sy = v }
-                }
-                val px = frame.left + sx
-                val py = frame.top + sy
-                val luma = frame.y[py * frame.yRowStride + px * frame.yPixelStride + frame.sampleOffset].toInt() and 0xff
-                val c = (py shr 1) * frame.uvRowStride + (px shr 1) * frame.uvPixelStride + frame.sampleOffset
-                val cb = (frame.u[c].toInt() and 0xff) - 128
-                val cr = (frame.v[c].toInt() and 0xff) - 128
-                val l = 298 * (luma - 16) + 128
-                val r = clamp((l + 409 * cr) shr 8)
-                val g = clamp((l - 100 * cb - 208 * cr) shr 8)
-                val b = clamp((l + 516 * cb) shr 8)
+                val luma = y[ry + colY[ox]].toInt() and 0xff
+                val c = rc + colC[ox]
+                val l = LUMA[luma]
+                val cb = cbPlane[c].toInt() and 0xff
+                val cr = crPlane[c].toInt() and 0xff
+                val r = clamp((l + CR_R[cr]) shr 8)
+                val g = clamp((l - CB_G[cb] - CR_G[cr]) shr 8)
+                val b = clamp((l + CB_B[cb]) shr 8)
                 pixels[i++] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
     }
+
+    // Offsets into the planes for a source row or column; a pixel's offset is its row's plus its column's.
+    private fun row(f: YuvFrame, sy: Int) = (f.top + sy) * f.yRowStride + f.sampleOffset
+    private fun column(f: YuvFrame, sx: Int) = (f.left + sx) * f.yPixelStride
+    private fun chromaRow(f: YuvFrame, sy: Int) = ((f.top + sy) shr 1) * f.uvRowStride + f.sampleOffset
+    private fun chromaColumn(f: YuvFrame, sx: Int) = ((f.left + sx) shr 1) * f.uvPixelStride
+
+    // BT.601 limited-range terms for every 8-bit value, so the pixel loop only adds and shifts.
+    private val LUMA = IntArray(256) { 298 * (it - 16) + 128 }
+    private val CR_R = IntArray(256) { 409 * (it - 128) }
+    private val CB_G = IntArray(256) { 100 * (it - 128) }
+    private val CR_G = IntArray(256) { 208 * (it - 128) }
+    private val CB_B = IntArray(256) { 516 * (it - 128) }
 
     private fun clamp(x: Int) = if (x < 0) 0 else if (x > 255) 255 else x
 }
