@@ -263,10 +263,9 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
         }
     }
     val isPlaying by rememberUpdatedState(playing)
-    // Stops both decoders while the app is in the background, and re-aligns them on return.
+    // Stops both decoders while the app is in the background. No seek here: seeking both players while
+    // they were still preparing left them black and frozen on the emulator.
     LifecycleStartEffect(playerA, playerB) {
-        playerA.seekTo(startA)
-        playerB.seekTo(startB)
         playerA.playWhenReady = isPlaying
         playerB.playWhenReady = isPlaying
         onStopOrDispose {

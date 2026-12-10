@@ -144,6 +144,8 @@ app/src/main/java/com/atsukio/runningcoach/
   late save brings the clip back.
 - Overlay export and replay map player or file time to pose frames by timestamp (`OverlayVideoExporter.poseIndexAt`,
   `frameAt` in `ui/VideoReplay.kt`, tested in `FrameMathTest`), never by a frame's position in the file.
+- Don't `seekTo` an ExoPlayer from a lifecycle-start effect while it may still be preparing: on the compare screen
+  it left both players black and frozen on most visits. Only toggle `playWhenReady` there.
 
 ## Keeping sessions small
 
