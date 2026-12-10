@@ -23,6 +23,7 @@ This file covers how to work on it.
 6. **Always follow Conventional Commits.** Every commit message must strictly follow Conventional Commits
    (e.g. `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`) in lowercase imperative format
    (e.g. `feat: add ...`, `fix: resolve ...`). Commit and push only when instructed by the user and once verification passes.
+   [CONTRIBUTING.md](CONTRIBUTING.md) has the same rule for people; keep the two in step.
 
 ## Build, test and verify
 
