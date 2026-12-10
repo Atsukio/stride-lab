@@ -24,6 +24,11 @@ class CoachSettings(context: Context) {
         get() = prefs.getBoolean(KEY_LIVE, true)
         set(value) = prefs.edit { putBoolean(KEY_LIVE, value) }
 
+    /** Shutter for recording as in 1/[shutterSpeed] s, or 0 to leave exposure to the camera. */
+    var shutterSpeed: Int
+        get() = prefs.getInt(KEY_SHUTTER, 0).takeIf { it in SHUTTER_OPTIONS } ?: 0
+        set(value) = prefs.edit { putInt(KEY_SHUTTER, value) }
+
     /** How long each clip records for, in seconds. */
     var recordSeconds: Int
         get() = prefs.getInt(KEY_RECORD_SECONDS, DEFAULT_RECORD_SECONDS).takeIf { it in RECORD_OPTIONS } ?: DEFAULT_RECORD_SECONDS
@@ -63,6 +68,8 @@ class CoachSettings(context: Context) {
 
     companion object {
         val RECORD_OPTIONS = listOf(10, 15, 20, 30)
+        val SHUTTER_OPTIONS = listOf(0, 250, 500)
+        private const val KEY_SHUTTER = "shutter_speed"
         val METRONOME_RANGE = 140..210
         private const val DEFAULT_METRONOME_SPM = 170
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"

@@ -203,10 +203,12 @@ fun CaptureScreen(
         val provider = cameraProvider(context)
         val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
         // 16:9 like the video, so the preview shows exactly what gets recorded and analysed.
+        val shutter = FastShutter(settings.shutterSpeed)
         val preview = Preview.Builder()
             .setResolutionSelector(
                 ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY).build(),
             )
+            .also(shutter::attach)
             .build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
         fun recorder() = Recorder.Builder()
@@ -236,8 +238,9 @@ fun CaptureScreen(
                         val camera60Fps = camera.cameraInfo.supportedFrameRateRanges.any { it.upper >= 60 }
                         analyzer = LivePoseAnalyzer(context, GpuCheck.shouldUseGpu(context, settings.useGpu), camera60Fps)
                             .also { analysis.setAnalyzer(analysisExecutor, it) }
+                        shutter.bind(camera, if (at60) 60 else 30)
                     } else {
-                        provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+                        shutter.bind(provider.bindToLifecycle(lifecycleOwner, selector, preview, capture), if (at60) 60 else 30)
                     }
                     liveAnalyzer = analyzer
                     liveUnavailable = liveOn && !withLive

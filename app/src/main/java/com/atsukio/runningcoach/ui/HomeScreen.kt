@@ -420,6 +420,7 @@ private fun SettingsDialog(settings: CoachSettings, onDismiss: () -> Unit) {
     var text by remember { mutableStateOf(settings.runnerHeightCm.roundToInt().toString()) }
     var seconds by remember { mutableIntStateOf(settings.recordSeconds) }
     var live by remember { mutableStateOf(settings.liveAnalysis) }
+    var shutter by remember { mutableIntStateOf(settings.shutterSpeed) }
     var gpu by remember { mutableStateOf(settings.useGpu) }
     var spoken by remember { mutableStateOf(settings.spokenCues) }
     var appearance by remember { mutableStateOf(settings.appearance) }
@@ -459,6 +460,22 @@ private fun SettingsDialog(settings: CoachSettings, onDismiss: () -> Unit) {
                         FilterChip(selected = seconds == option, onClick = { seconds = option }, label = { Text("$option s") })
                     }
                 }
+                Text("Shutter", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CoachSettings.SHUTTER_OPTIONS.forEach { option ->
+                        FilterChip(
+                            selected = shutter == option,
+                            onClick = { shutter = option },
+                            label = { Text(if (option == 0) "Auto" else "1/$option s") },
+                        )
+                    }
+                }
+                Text(
+                    "A faster shutter keeps feet sharp while they swing, which helps find each landing. It needs good " +
+                        "light: the picture gets grainier, and in a dim room the app uses the fastest shutter the light allows.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 SettingSwitch(
                     title = "Analyse while recording",
                     detail = "Results are ready almost as soon as the clip ends. Uses more battery and can warm the phone.",
@@ -493,6 +510,7 @@ private fun SettingsDialog(settings: CoachSettings, onDismiss: () -> Unit) {
                     value?.let { settings.runnerHeightCm = it }
                     settings.recordSeconds = seconds
                     settings.liveAnalysis = live
+                    settings.shutterSpeed = shutter
                     settings.useGpu = gpu
                     settings.spokenCues = spoken
                     settings.appearance = appearance
