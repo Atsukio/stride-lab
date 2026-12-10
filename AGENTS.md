@@ -35,8 +35,8 @@ machine points at JDK 17. App code targets Java 17. compileSdk and targetSdk are
 ```
 
 - The first build downloads the pose model into `app/src/main/assets/` and checks its SHA-256. The model is
-  git-ignored. Never change `poseModelSha256` to make a build pass.
-- **Lint baseline: 0 errors, 26 warnings, 2 hints (28 entries).** Nearly all are "newer version available"
+  git-ignored. Never change `poseModelSha256` to make a build pass. (Lite and Heavy were tried on 10 Dec 2026: no faster, no better on real clips.)
+- **Lint baseline: 0 errors, 25 warnings, 2 hints (27 entries).** Nearly all are "newer version available"
   notices. A change must not add any; read `app/build/reports/lint-results-debug.txt` to check.
 - Unit tests are in `app/src/test/`. The analysis code is pure Kotlin and is tested against a synthetic
   runner. Add or update tests whenever logic in `analysis/`, `pose/`, `sensors/` or `share/` changes.
@@ -59,7 +59,7 @@ machine points at JDK 17. App code targets Java 17. compileSdk and targetSdk are
 ## Devices
 
 - adb isn't on PATH: use `"$LOCALAPPDATA/Android/Sdk/platform-tools/adb.exe"`.
-- The user's phone is a **Google Pixel 10 Pro**, usually connected over wireless debugging. Run
+- The user's phone is a **Google Pixel 10 Pro XL** (adb model `Pixel_10_Pro_XL`), usually connected over wireless debugging. Run
   `adb devices` to get its serial, then target it with `-s <serial>`, because an emulator may also be attached.
 - Emulator AVD: `Medium_Phone_API_37.0` (`$LOCALAPPDATA/Android/Sdk/emulator/emulator.exe -avd Medium_Phone_API_37.0`).
   Shut it down afterwards with `adb emu kill`.
@@ -121,6 +121,13 @@ app/src/main/java/com/atsukio/runningcoach/
 - MediaPipe given a model *path* re-copies it into `cache/mediapipe_asset_cache` on every detector created, and
   parallel detectors crashed the app with SIGBUS (seen on the Pixel 4, 5 and 7 Nov). `PoseModel` maps the model
   from the APK once and passes a buffer; never go back to `setModelAssetPath`.
+- **Analysis speed** (Pixel 10 Pro XL, 10 Dec 2026): each detect call costs ~110 ms however many run at once, so speed
+  comes from running detectors side by side (`PoseExtractor.workerCount`: 4 on 8+ cores), not from the model or the
+  YUV conversion. Tried and dropped: brightening or contrast before detection (worse poses), frames shrunk to
+  480 or 360 px (little faster, cadence moved up to 50 spm), converting on the detector threads (no gain: the
+  phone is short of total CPU), so decoding the video once instead of twice wouldn't help either. Time changes with
+  `PipelineBenchmarkTest` (run by hand with `am instrument -e bench true -e clips <ids> -e modes plain,w2`); it prints
+  a per-stage breakdown and the figures, which must not move.
 - To find the Pixel run's crash, read `adb logcat -d -b crash`: native crashes skip the in-app crash log.
 - The share FileProvider exposes only `cacheDir/shared/`, and that folder is cleared on each share. Keep it that way.
 - The setup diagram must clearly show the camera **side-on** to the runner, never facing them.
@@ -144,6 +151,15 @@ app/src/main/java/com/atsukio/runningcoach/
   late save brings the clip back.
 - Overlay export and replay map player or file time to pose frames by timestamp (`OverlayVideoExporter.poseIndexAt`,
   `frameAt` in `ui/VideoReplay.kt`, tested in `FrameMathTest`), never by a frame's position in the file.
+- **Left/right legs on real clips.** MediaPipe flickers the leg labels for a few frames as the legs pass. `PoseCleaner`
+  fixes clear swaps frame by frame, then a whole-clip Viterbi labelling (`legLabels`) is applied only to flickers of
+  up to 0.15 s (`flickers`). Applying the Viterbi labelling everywhere fixed more on screen but moved cadence by
+  25-30 spm on some real clips, so don't widen it without checking real clips. Longer "sticky" swaps after the legs
+  overlap remain. To check a cleaner change, copy clips from the Pixel (with the user's say-so) into a folder laid
+  out like `filesDir` and run `PoseProbe` (unit test, skipped unless `POSE_PROBE_DIR` is set): `chart` plots left
+  and right ankle x, `swaps` lists swapped frames, and `overlay` draws the cleaned legs on frames extracted with
+  ffmpeg (`POSE_PROBE_FRAMES`, `POSE_PROBE_CLIP`). Judge by the overlays, not a frame-to-frame flip count, which
+  misled. Never commit the user's clips or anything made from them.
 - Don't `seekTo` an ExoPlayer from a lifecycle-start effect while it may still be preparing: on the compare screen
   it left both players black and frozen on most visits. Only toggle `playWhenReady` there.
 
