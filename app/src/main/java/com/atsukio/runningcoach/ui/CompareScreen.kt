@@ -43,6 +43,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -54,6 +55,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,7 +95,7 @@ private class ClipData(val session: Session, val pose: PoseTrack?, val video: Fi
 }
 
 private fun loadClip(repo: SessionRepository, session: Session) =
-    ClipData(session, repo.loadPose(session.id)?.let(PoseCleaner::clean), repo.videoFile(session.id))
+    ClipData(session, repo.loadPose(session.id)?.let(PoseCleaner::clean), repo.existingVideoFile(session.id))
 
 /**
  * Two clips side by side. The videos loop the same number of landings and play at matching speeds, so
@@ -111,17 +113,19 @@ fun CompareScreen(id: String, onBack: () -> Unit) {
     var second by remember { mutableStateOf<ClipData?>(null) }
 
     LaunchedEffect(id) {
-        val (clip, list) = withContext(Dispatchers.IO) {
+        val (clip, list, defaultId) = withContext(Dispatchers.IO) {
             val session = repo.get(id)
             // Newest first, so the default is the most recent other clip that has a video to show.
             // Only clips filmed from the same side: a rear clip and a side-on one share almost no measurements.
             val view = session?.metrics?.view
             val all = repo.list().filter { it.id != id && it.metrics != null && it.metrics.view == view }
-            session?.let { loadClip(repo, it) } to all
+            // File checks stay on the IO thread too.
+            val default = (all.firstOrNull { repo.hasVideo(it.id) && repo.hasPose(it.id) } ?: all.firstOrNull())?.id
+            Triple(session?.let { loadClip(repo, it) }, all, default)
         }
         first = clip
         others = list
-        if (otherId == null) otherId = (list.firstOrNull { repo.hasVideo(it.id) && repo.hasPose(it.id) } ?: list.firstOrNull())?.id
+        if (otherId == null) otherId = defaultId
         loaded = true
     }
     // Keyed on the list too: after a rotation the saved choice is restored before the list has loaded.
@@ -259,6 +263,17 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
         }
     }
     val isPlaying by rememberUpdatedState(playing)
+    // Stops both decoders while the app is in the background, and re-aligns them on return.
+    LifecycleStartEffect(playerA, playerB) {
+        playerA.seekTo(startA)
+        playerB.seekTo(startB)
+        playerA.playWhenReady = isPlaying
+        playerB.playWhenReady = isPlaying
+        onStopOrDispose {
+            playerA.playWhenReady = false
+            playerB.playWhenReady = false
+        }
+    }
 
     // A new stride: both clips jump to its start.
     LaunchedEffect(index) {
@@ -277,7 +292,13 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
     }
     var positionA by remember { mutableLongStateOf(startA) }
     var positionB by remember { mutableLongStateOf(startB) }
-    LaunchedEffect(index, speed) {
+    // Polls only while playing; the loop-back below is only needed then, and a paused screen can go idle.
+    LaunchedEffect(index, speed, playing) {
+        if (!playing) {
+            positionA = playerA.currentPosition
+            positionB = playerB.currentPosition
+            return@LaunchedEffect
+        }
         while (true) {
             withFrameMillis {
                 positionA = playerA.currentPosition
@@ -298,19 +319,21 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
         }
     }
 
-    val frameA = frameAt(positionA, fpsA)
-    val frameB = frameAt(positionB, fpsB)
-    val contactA = contactsA.minByOrNull { abs(it - frameA) }
-    val isContactA = contactA != null && abs(contactA - frameA) <= (fpsA * 0.18f).roundToInt().coerceAtLeast(2)
-    val activeStrikeA = if (isContactA && contactA != null) {
-        first.session.metrics?.footStrikes?.getOrNull(contactsA.indexOf(contactA))
-    } else null
-
-    val contactB = contactsB.minByOrNull { abs(it - frameB) }
-    val isContactB = contactB != null && abs(contactB - frameB) <= (fpsB * 0.18f).roundToInt().coerceAtLeast(2)
-    val activeStrikeB = if (isContactB && contactB != null) {
-        second.session.metrics?.footStrikes?.getOrNull(contactsB.indexOf(contactB))
-    } else null
+    // Read as pose frames, so composition runs per pose frame rather than per vsync.
+    val frameA by remember(fpsA) { derivedStateOf { frameAt(positionA, fpsA) } }
+    val frameB by remember(fpsB) { derivedStateOf { frameAt(positionB, fpsB) } }
+    val activeStrikeA = remember(frameA, contactsA) {
+        val contactA = contactsA.minByOrNull { abs(it - frameA) }
+        if (contactA != null && abs(contactA - frameA) <= (fpsA * 0.18f).roundToInt().coerceAtLeast(2)) {
+            first.session.metrics?.footStrikes?.getOrNull(contactsA.indexOf(contactA))
+        } else null
+    }
+    val activeStrikeB = remember(frameB, contactsB) {
+        val contactB = contactsB.minByOrNull { abs(it - frameB) }
+        if (contactB != null && abs(contactB - frameB) <= (fpsB * 0.18f).roundToInt().coerceAtLeast(2)) {
+            second.session.metrics?.footStrikes?.getOrNull(contactsB.indexOf(contactB))
+        } else null
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -325,7 +348,7 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        val fraction = if (endA > startA) ((positionA - startA).toFloat() / (endA - startA)).coerceIn(0f, 1f) else 0f
+        val fraction = if (endA > startA) ((frameStartMs(frameA, fpsA) - startA).toFloat() / (endA - startA)).coerceIn(0f, 1f) else 0f
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -359,8 +382,12 @@ private fun SyncedPlayers(first: ClipData, second: ClipData) {
             value = fraction,
             onValueChange = { f ->
                 playing = false
-                playerA.seekTo(startA + (f * (endA - startA)).toLong())
-                playerB.seekTo(startB + (f * (endB - startB)).toLong())
+                val targetA = startA + (f * (endA - startA)).toLong()
+                val targetB = startB + (f * (endB - startB)).toLong()
+                playerA.seekTo(targetA)
+                playerB.seekTo(targetB)
+                positionA = targetA
+                positionB = targetB
             },
         )
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

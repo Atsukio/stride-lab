@@ -9,6 +9,7 @@ import androidx.core.content.edit
 import com.atsukio.runningcoach.analysis.FramePose
 import com.atsukio.runningcoach.analysis.Landmark
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlin.math.hypot
 
 /**
@@ -42,11 +43,17 @@ object GpuCheck {
         }.getOrNull() ?: 0
         val frames = try {
             val sampled = ArrayList<Bitmap>()
-            var index = 0
-            CodecFrameSource(video, rotation, maxSide = 720, limit = SAMPLE_SPAN).frames { frame ->
-                if (index++ % SAMPLE_EVERY == 0) sampled.add(frame.bitmap) else frame.bitmap.recycle()
+            try {
+                // Unwanted frames are skipped in the decoder, so they are never converted to bitmaps.
+                CodecFrameSource(video, rotation, maxSide = 720, wanted = { it % SAMPLE_EVERY == 0 }, lastWanted = SAMPLE_SPAN - 1)
+                    .frames { frame -> sampled.add(frame.bitmap) }
+            } catch (e: Throwable) {
+                sampled.forEach { it.recycle() }
+                throw e
             }
             sampled
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Couldn't decode frames for the GPU check", e)
             return
@@ -55,6 +62,8 @@ object GpuCheck {
             val gpu = Landmarker(context, preferGpu = true)
             val gpuPoses = gpu.use { landmarker ->
                 if (!landmarker.usingGpu) null else frames.map { bitmap -> landmarker.detect(bitmap) }
+                    // detect() quietly switches to CPU if the GPU throws; those poses must not count as GPU.
+                    .takeIf { landmarker.usingGpu }
             }
             val verdict = if (gpuPoses == null) {
                 Verdict.UNAVAILABLE

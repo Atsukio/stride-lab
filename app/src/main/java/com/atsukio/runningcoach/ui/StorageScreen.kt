@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.atsukio.runningcoach.data.CrashLog
 import com.atsukio.runningcoach.data.SessionRepository
+import com.atsukio.runningcoach.data.StorageUsage
 import com.atsukio.runningcoach.data.outdatedClips
 import com.atsukio.runningcoach.data.remeasureOutdated
 import androidx.compose.runtime.LaunchedEffect
@@ -49,8 +50,17 @@ fun StorageScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val repo = remember { SessionRepository(context) }
     val scope = rememberCoroutineScope()
-    var usage by remember { mutableStateOf(repo.storageUsage()) }
-    var crashLog by remember { mutableStateOf(CrashLog.read(context)) }
+    // Loaded off the main thread: sizing walks every session folder.
+    var usage by remember { mutableStateOf<StorageUsage?>(null) }
+    var crashLog by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val loadedUsage = repo.storageUsage()
+            val loadedLog = CrashLog.read(context)
+            usage = loadedUsage
+            crashLog = loadedLog
+        }
+    }
     var pendingDelete by remember { mutableStateOf<Pair<String, Long?>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var outdated by remember { mutableStateOf<Int?>(null) }
@@ -72,9 +82,13 @@ fun StorageScreen(onBack: () -> Unit) {
             Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Videos use ${megabytes(usage.videoBytes)}.", style = MaterialTheme.typography.titleMedium)
+            val shownUsage = usage
             Text(
-                "Results, poses and watch readings use ${megabytes(usage.otherBytes)}. Deleting a video keeps " +
+                if (shownUsage == null) "Checking…" else "Videos use ${megabytes(shownUsage.videoBytes)}.",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                "Results, poses and watch readings use ${shownUsage?.let { megabytes(it.otherBytes) } ?: "…"}. Deleting a video keeps " +
                     "its results, charts and skeleton view, so the session still shows what it found.",
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -87,7 +101,7 @@ fun StorageScreen(onBack: () -> Unit) {
             ).forEach { (label, days) ->
                 OutlinedButton(
                     onClick = { pendingDelete = label to days },
-                    enabled = !busy && usage.videoBytes > 0,
+                    enabled = !busy && (shownUsage?.videoBytes ?: 0L) > 0,
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(label) }
             }
@@ -153,8 +167,11 @@ fun StorageScreen(onBack: () -> Unit) {
                     busy = true
                     scope.launch {
                         val cutoff = if (days == null) Long.MAX_VALUE else System.currentTimeMillis() - days * DAY_MS
-                        val (count, freed) = withContext(Dispatchers.IO) { repo.deleteVideosBefore(cutoff) }
-                        usage = repo.storageUsage()
+                        val (deleted, newUsage) = withContext(Dispatchers.IO) {
+                            repo.deleteVideosBefore(cutoff) to repo.storageUsage()
+                        }
+                        val (count, freed) = deleted
+                        usage = newUsage
                         busy = false
                         Toast.makeText(
                             context,

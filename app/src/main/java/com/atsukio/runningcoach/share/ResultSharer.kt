@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.system.Os
 import androidx.core.content.FileProvider
 import com.atsukio.runningcoach.analysis.Feedback
 import com.atsukio.runningcoach.analysis.PoseTrack
@@ -64,19 +65,26 @@ object ResultSharer {
             mkdirs()
         }
         val name = "stride-lab-" + SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(Date(session.createdAt))
-        val png = File(dir, "$name.png")
-        png.outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        val files = mutableListOf(png)
-        if (options.includeVideo && video.exists()) files += video.copyTo(File(dir, "$name.mp4"))
-        if (options.report) {
-            val pdf = File(dir, "$name-report.pdf")
-            ReportPdf.write(pdf, session, feedback, date, reportStills(session, pose, video))
-            files += pdf
-        }
-        if (options.overlayVideo && video.exists() && pose != null && metrics != null) {
-            val overlay = File(dir, "$name-skeleton.mp4")
-            OverlayVideoExporter.export(video, pose, metrics, session.playbackFps, overlay, onProgress)
-            files += overlay
+        val files = mutableListOf<File>()
+        try {
+            val png = File(dir, "$name.png")
+            png.outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            files += png
+            if (options.includeVideo && video.exists()) files += linkOrCopy(video, File(dir, "$name.mp4"))
+            if (options.report) {
+                val pdf = File(dir, "$name-report.pdf")
+                ReportPdf.write(pdf, session, feedback, date, reportStills(session, pose, video))
+                files += pdf
+            }
+            if (options.overlayVideo && video.exists() && pose != null && metrics != null) {
+                val overlay = File(dir, "$name-skeleton.mp4")
+                OverlayVideoExporter.export(video, pose, metrics, session.playbackFps, overlay, onProgress)
+                files += overlay
+            }
+        } catch (t: Throwable) {
+            // A failed or cancelled share would otherwise leave a copy of the clip in cache until the next one.
+            dir.deleteRecursively()
+            throw t
         }
 
         val authority = "${context.packageName}.share"
@@ -97,6 +105,21 @@ object ResultSharer {
         send.clipData = ClipData.newRawUri(null, uris.first()).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         return Intent.createChooser(send, "Share your results")
+    }
+
+    /**
+     * Puts [source] at [dest] as a hard link, which is instant and takes no space, and copies it when the
+     * link is refused (another filesystem, or a security policy). Deleting the link leaves the clip intact.
+     */
+    internal fun linkOrCopy(source: File, dest: File, link: (String, String) -> Unit = Os::link): File {
+        dest.delete()
+        try {
+            link(source.path, dest.path)
+        } catch (e: Exception) {
+            dest.delete()
+            source.copyTo(dest)
+        }
+        return dest
     }
 
     /** Up to three landings spread across the clip, for the report. Empty when the video is gone. */

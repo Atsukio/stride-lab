@@ -106,8 +106,15 @@ internal fun VideoReplay(
     var positionMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(speed) { player.setPlaybackSpeed(speed) }
     LaunchedEffect(playing) { player.playWhenReady = playing }
-    LaunchedEffect(player) {
-        while (true) withFrameMillis { positionMs = player.currentPosition }
+    // Only the pose frame is read in composition, so the screen recomposes per pose frame, not per vsync.
+    val frame by remember(playbackFps) { androidx.compose.runtime.derivedStateOf { frameAt(positionMs, playbackFps) } }
+    // Polls only while playing, so a paused replay lets the display go idle.
+    LaunchedEffect(player, playing) {
+        if (playing) {
+            while (true) withFrameMillis { positionMs = player.currentPosition }
+        } else {
+            positionMs = player.currentPosition
+        }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -124,7 +131,6 @@ internal fun VideoReplay(
                     modifier = Modifier.fillMaxSize(),
                 )
                 if (showSkeleton && pose != null) {
-                    val frame = frameAt(positionMs, playbackFps)
                     SkeletonOverlay(
                         if (showRaw && rawPose != null) rawPose else pose,
                         frame,
@@ -148,7 +154,6 @@ internal fun VideoReplay(
             Spacer(Modifier.weight(1f))
             Switch(checked = showSkeleton, onCheckedChange = { showSkeleton = it })
         }
-        val frame = frameAt(positionMs, playbackFps)
         // Wraps rather than squeezing: with both Raw and Last time showing, one row is too narrow on a phone,
         // and the frame label below used to be crushed to one letter per line.
         FlowRow(
@@ -159,7 +164,9 @@ internal fun VideoReplay(
             fun step(by: Int) {
                 playing = false
                 player.playWhenReady = false
-                player.seekTo(frameStartMs((frame + by).coerceAtLeast(0), playbackFps))
+                val target = frameStartMs((frame + by).coerceAtLeast(0), playbackFps)
+                player.seekTo(target)
+                positionMs = target
             }
             OutlinedButton(onClick = { step(-1) }) { Text("‹ Frame") }
             OutlinedButton(onClick = { step(1) }) { Text("Frame ›") }
@@ -173,7 +180,7 @@ internal fun VideoReplay(
             }
         }
         Text(
-            "Frame $frame · %.2f s".format(positionMs / 1000.0),
+            "Frame $frame · %.2f s".format(frame / playbackFps.toDouble()),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.align(Alignment.End),
