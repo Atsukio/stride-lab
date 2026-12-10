@@ -286,7 +286,7 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
      */
     private suspend fun detect(source: FrameSource, expected: Int, onProgress: (Float) -> Unit): Detected =
         coroutineScope {
-            val decoded = Channel<DecodedFrame>(BUFFERED_FRAMES)
+            val decoded = Channel<DecodedFrame>(BUFFERED_FRAMES, onUndeliveredElement = { it.bitmap.recycle() })
             launch {
                 try {
                     source.frames { decoded.send(it) }
@@ -310,8 +310,11 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                                 if (!landmarker.usingGpu && onGpu.awaitAll().any { it }) return@withContext "CPU skipped"
                                 var handled = 0
                                 for (frame in decoded) {
-                                    val pose = landmarker.detect(frame.bitmap)
-                                    frame.bitmap.recycle()
+                                    val pose = try {
+                                        landmarker.detect(frame.bitmap)
+                                    } finally {
+                                        frame.bitmap.recycle()
+                                    }
                                     synchronized(results) { results[frame.index] = pose }
                                     handled++
                                     onProgress(min(1f, done.incrementAndGet().toFloat() / max(1, expected)))
@@ -321,7 +324,14 @@ class PoseExtractor(private val context: Context, private val useGpu: Boolean = 
                         }
                     }
                 }
-            }.awaitAll()
+            }.let {
+                try {
+                    it.awaitAll()
+                } finally {
+                    // Recycles frames still buffered if a worker failed or the scope was cancelled.
+                    decoded.cancel()
+                }
+            }
             Detected(results, source.name, workers.joinToString(", "))
         }
 

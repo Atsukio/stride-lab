@@ -51,13 +51,16 @@ internal object OverlayVideoExporter {
                 val active = encoder ?: VideoEncoder(frame.bitmap.width, frame.bitmap.height, playbackFps, out).also { encoder = it }
                 if (firstTimestamp < 0) firstTimestamp = frame.timestampUs
                 val canvasBitmap = if (frame.bitmap.isMutable) frame.bitmap else frame.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-                paint(canvasBitmap, frame.index, track, metrics.contactFrames, annotations, hold, landingWindow)
+                // The track is on an even timeline (FrameTiming.regularise), so a frame's place in the file
+                // drifts from its pose on variable-rate clips; its timestamp doesn't.
+                val poseIndex = poseIndexAt(frame.timestampUs, playbackFps)
+                paint(canvasBitmap, poseIndex, track, metrics.contactFrames, annotations, hold, landingWindow)
                 active.add(canvasBitmap, frame.timestampUs - firstTimestamp)
                 // Two full frames per video frame: freed now rather than left for the garbage collector.
                 if (canvasBitmap !== frame.bitmap) canvasBitmap.recycle()
                 frame.bitmap.recycle()
                 written++
-                onProgress((frame.index + 1f) / total)
+                onProgress(((poseIndex + 1f) / total).coerceIn(0f, 1f))
             }
             val finished = checkNotNull(encoder) { "The clip has no frames to export" }
             finished.finish()
@@ -66,6 +69,13 @@ internal object OverlayVideoExporter {
         }
         check(written > 0) { "The clip has no frames to export" }
     }
+
+    /**
+     * The pose track index for a decoded frame at [timestampUs]. Regular frame i is at i / [fps] seconds
+     * of video time from zero, so the file's own times are used as they are, not offset to the first frame.
+     */
+    internal fun poseIndexAt(timestampUs: Long, fps: Float): Int =
+        (timestampUs * fps.toDouble() / 1_000_000.0).roundToInt().coerceAtLeast(0)
 
     private fun paint(
         bitmap: Bitmap,

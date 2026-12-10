@@ -24,6 +24,9 @@ class RunRecorder private constructor(context: Context) {
     private val samples = mutableListOf<SensorSample>()
     private var job: Job? = null
 
+    /** Orders the periodic save against finish(), which cancels the loop without waiting for it. */
+    private val saveLock = Any()
+
     private val _active = MutableStateFlow<WholeRun?>(null)
     val active = _active.asStateFlow()
 
@@ -31,7 +34,7 @@ class RunRecorder private constructor(context: Context) {
         _active.value?.let { return it }
         val run = WholeRun(id = repo.newSessionId(), startedAt = System.currentTimeMillis())
         synchronized(samples) { samples.clear() }
-        repo.saveRun(run)
+        synchronized(saveLock) { repo.saveRun(run) }
         _active.value = run
         job = scope.launch {
             var sinceSave = 0
@@ -40,7 +43,10 @@ class RunRecorder private constructor(context: Context) {
                 val tSec = (System.currentTimeMillis() - run.startedAt) / 1000.0
                 hub.freshStats()?.let { synchronized(samples) { samples += it.toSample(tSec) } }
                 if (++sinceSave >= 30) {
-                    repo.saveRun(snapshot(run))
+                    // Checked inside the lock: once finish() has cleared the run, a late save must not overwrite it.
+                    synchronized(saveLock) {
+                        if (_active.value?.id == run.id) repo.saveRun(snapshot(run))
+                    }
                     sinceSave = 0
                 }
             }
@@ -53,8 +59,10 @@ class RunRecorder private constructor(context: Context) {
         job?.cancel()
         job = null
         val finished = snapshot(run).copy(endedAt = System.currentTimeMillis())
-        repo.saveRun(finished)
-        _active.value = null
+        synchronized(saveLock) {
+            _active.value = null
+            repo.saveRun(finished)
+        }
         return finished
     }
 

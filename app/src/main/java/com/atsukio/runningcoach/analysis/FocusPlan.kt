@@ -23,7 +23,7 @@ data class FocusPlan(
 /** A clip taken since the plan started, reduced to what progress needs. */
 class PlanClip(val createdAt: Long, val metrics: GaitMetrics, val speedKmh: Double?)
 
-/** Where a plan stands: how far through, the check-in clips so far, and how the latest one measured up. */
+/** Where a plan stands: how far through, the check-in clips that measured the topic, and how the latest one did. */
 class PlanProgress(
     val day: Int,
     val totalDays: Int,
@@ -44,14 +44,16 @@ object PlanTracker {
         val totalDays = plan.weeks * 7
         val elapsedDays = ((now - plan.startedAt) / DAY_MS).toInt().coerceAtLeast(0)
         val since = clips.filter { it.createdAt > plan.startedAt }.sortedBy { it.createdAt }
-        val latest = since.lastOrNull()?.let { clip ->
+        // Only clips that can measure the topic count: a side-on clip says nothing about hip drop, nor a rear one
+        // about overstriding, so a newer clip from the other view mustn't hide the last real check-in.
+        val reviews = since.mapNotNull { clip ->
             Coach.review(clip.metrics, clip.speedKmh).firstOrNull { measurementKey(it.topic) == measurementKey(plan.topic) }
         }
         return PlanProgress(
             day = (elapsedDays + 1).coerceAtMost(totalDays),
             totalDays = totalDays,
-            checkIns = since.size,
-            latest = latest,
+            checkIns = reviews.size,
+            latest = reviews.lastOrNull(),
             timeIsUp = elapsedDays >= totalDays,
         )
     }

@@ -167,11 +167,14 @@ class LivePoseAnalyzer(
         }
 
         fun tryDetect(bitmap: Bitmap, timeNs: Long, gen: Int, brightness: Int): Boolean {
-            val detector = landmarker ?: return false
+            if (landmarker == null) return false
             if (!busy.compareAndSet(false, true)) return false
             try {
                 executor.execute {
                     try {
+                        // Read again here: close() clears it on this same thread, so a task queued after the
+                        // close never touches a closed detector.
+                        val detector = landmarker ?: return@execute
                         val pose = detector.detect(bitmap)
                         synchronized(lock) {
                             if (gen == generation && recording) poses += LiveAlignment.TimedPose(timeNs, pose)
@@ -192,7 +195,11 @@ class LivePoseAnalyzer(
         }
 
         fun close() {
-            runCatching { executor.execute { landmarker?.close() } }
+            runCatching { executor.execute {
+                val l = landmarker
+                landmarker = null
+                l?.close()
+            } }
             executor.shutdown()
         }
     }

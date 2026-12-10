@@ -146,8 +146,7 @@ internal object FrontalAnalyzer {
         val standing = s.point(stance.side.hip, f)
         val lifted = s.point(other(stance.side).hip, f)
         if (!standing.isValid || !lifted.isValid) return@mapNotNull null
-        // Image y grows downwards, so a lower hip has the larger y.
-        Math.toDegrees(atan2(lifted.y - standing.y, abs(lifted.x - standing.x)))
+        hipDropDeg(standing, lifted)
     }.maxOrNull()
 
     /**
@@ -160,11 +159,23 @@ internal object FrontalAnalyzer {
         val ankle = s.point(stance.side.ankle, f)
         val otherHip = s.point(other(stance.side).hip, f)
         if (!hip.isValid || !knee.isValid || !ankle.isValid || !otherHip.isValid || ankle.y - hip.y < 1e-6) return@mapNotNull null
+        kneeInwardDeg(hip, knee, ankle, otherHip)
+    }.maxOrNull()
+
+    /** How far the lifted hip sits below the standing hip, in degrees. Image y grows downwards, so lower means larger y. */
+    fun hipDropDeg(standing: Vec2, lifted: Vec2): Double =
+        Math.toDegrees(atan2(lifted.y - standing.y, abs(lifted.x - standing.x)))
+
+    /**
+     * The angle the leg bends through at the knee; positive when the knee sits towards the other hip, negative when
+     * it sits outside the hip-to-ankle line. The caller guarantees the ankle is below the hip.
+     */
+    fun kneeInwardDeg(hip: Vec2, knee: Vec2, ankle: Vec2, otherHip: Vec2): Double {
         val onLine = hip.x + (ankle.x - hip.x) * (knee.y - hip.y) / (ankle.y - hip.y)
         val inwards = sign(otherHip.x - hip.x)
         val bend = 180.0 - angleAt(knee, hip, ankle)
-        if (inwards * (knee.x - onLine) >= 0) bend else -bend
-    }.maxOrNull()
+        return if (inwards * (knee.x - onLine) >= 0) bend else -bend
+    }
 
     /**
      * Sideways gap between each planted foot and the one before it, in pixels. A treadmill keeps the runner in

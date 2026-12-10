@@ -1,9 +1,6 @@
 package com.atsukio.runningcoach.analysis
 
-import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.roundToInt
-import kotlin.math.sign
 
 /**
  * What to draw on one stance of a front or rear clip: the hip line, the standing leg, the trunk, and the hip
@@ -47,9 +44,6 @@ class StanceAnnotation(
             val ankle = px(if (left) Landmark.LEFT_ANKLE else Landmark.RIGHT_ANKLE)
             val shoulders = midpoint(px(Landmark.LEFT_SHOULDER), px(Landmark.RIGHT_SHOULDER))
             if (listOf(standingHip, liftedHip, knee, ankle, shoulders).any { !it.isValid } || ankle.y - standingHip.y < 1e-6) return null
-            val onLine = standingHip.x + (ankle.x - standingHip.x) * (knee.y - standingHip.y) / (ankle.y - standingHip.y)
-            val bend = 180.0 - angleAt(knee, standingHip, ankle)
-            val inwards = sign(liftedHip.x - standingHip.x) * (knee.x - onLine) >= 0
             return StanceAnnotation(
                 standingHip = point(standingHip),
                 liftedHip = point(liftedHip),
@@ -57,8 +51,8 @@ class StanceAnnotation(
                 ankle = point(ankle),
                 shoulders = point(shoulders),
                 left = left,
-                dropDeg = Math.toDegrees(atan2(liftedHip.y - standingHip.y, abs(liftedHip.x - standingHip.x))),
-                kneeInwardDeg = if (inwards) bend else -bend,
+                dropDeg = FrontalAnalyzer.hipDropDeg(standingHip, liftedHip),
+                kneeInwardDeg = FrontalAnalyzer.kneeInwardDeg(standingHip, knee, ankle, liftedHip),
             )
         }
     }

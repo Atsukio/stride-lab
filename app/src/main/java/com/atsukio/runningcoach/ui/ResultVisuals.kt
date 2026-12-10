@@ -143,7 +143,7 @@ fun LandingCard(
     val contacts = metrics.contactFrames
     if (contacts.isEmpty()) return
     val frame = contacts[index.coerceIn(contacts.indices)]
-    val annotation = remember(frame) { landingAnnotation(track, metrics, frame) }
+    val annotation = remember(track, metrics, frame) { landingAnnotation(track, metrics, frame) }
     val legCm = remember(metrics) {
         metrics.overstrideCm?.let { cm -> metrics.overstrideLegRatio?.takeIf { abs(it) > 1e-6 }?.let { cm / it } }
     }

@@ -9,6 +9,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Bytes kept on the phone for sessions: the videos, and the results and pose data. */
 data class StorageUsage(val videoBytes: Long, val otherBytes: Long)
@@ -18,26 +19,43 @@ data class StorageUsage(val videoBytes: Long, val otherBytes: Long)
  * the pose track and the results, and `runs/<id>.json` holds whole runs.
  * Nothing is written anywhere else.
  */
-class SessionRepository(context: Context) {
-    private val root = File(context.filesDir, "sessions")
-    private val runsRoot = File(context.filesDir, "runs")
+class SessionRepository internal constructor(filesDir: File) {
+    constructor(context: Context) : this(context.filesDir)
+
+    private val root = File(filesDir, "sessions")
+    private val runsRoot = File(filesDir, "runs")
     private val json = Json { ignoreUnknownKeys = true }
 
     fun newSessionId(): String = UUID.randomUUID().toString()
 
+    /** The video's path, creating the session folder so a recording or import can write to it. */
     fun videoFile(id: String): File = File(dir(id), "video.mp4")
+
+    /** The video's path without creating anything, for reading, so a deleted clip's folder isn't brought back. */
+    fun existingVideoFile(id: String): File = File(File(root, id), "video.mp4")
 
     fun get(id: String): Session? {
         val file = File(File(root, id), SESSION_FILE)
-        if (!file.exists()) return null
-        return runCatching { json.decodeFromString<Session>(file.readText()) }.getOrNull()
+        val key = file.absolutePath
+        if (!file.exists()) {
+            sessionCache.remove(key)
+            return null
+        }
+        val modified = file.lastModified()
+        val length = file.length()
+        sessionCache[key]?.let { if (it.modified == modified && it.length == length) return it.session }
+        val session = runCatching { json.decodeFromString<Session>(file.readText()) }.getOrNull()
+        if (session != null) sessionCache[key] = CachedSession(modified, length, session) else sessionCache.remove(key)
+        return session
     }
 
     fun list(): List<Session> =
         root.listFiles().orEmpty().mapNotNull { get(it.name) }.sortedByDescending { it.createdAt }
 
     fun save(session: Session) {
-        writeSafely(File(dir(session.id), SESSION_FILE)) { it.writeText(json.encodeToString(session)) }
+        val file = File(dir(session.id), SESSION_FILE)
+        writeSafely(file) { it.writeText(json.encodeToString(session)) }
+        sessionCache.remove(file.absolutePath)
     }
 
     /**
@@ -45,16 +63,23 @@ class SessionRepository(context: Context) {
      * leaves the old file whole instead of a truncated one that can't be read.
      */
     private fun writeSafely(target: File, write: (File) -> Unit) {
-        val temp = File(target.parentFile, target.name + ".tmp")
-        write(temp)
-        if (!temp.renameTo(target)) {
-            temp.copyTo(target, overwrite = true)
-            temp.delete()
+        // One lock for the process: several repository instances share the same temporary file names.
+        synchronized(writeLock) {
+            target.parentFile?.mkdirs()
+            val temp = File(target.parentFile, target.name + ".tmp")
+            write(temp)
+            if (!temp.renameTo(target)) {
+                temp.copyTo(target, overwrite = true)
+                temp.delete()
+            }
         }
     }
 
     fun delete(id: String) {
-        File(root, id).deleteRecursively()
+        synchronized(writeLock) {
+            File(root, id).deleteRecursively()
+            sessionCache.remove(File(File(root, id), SESSION_FILE).absolutePath)
+        }
     }
 
     /** Removes clips that were recorded or imported but never finished analysing. */
@@ -62,7 +87,10 @@ class SessionRepository(context: Context) {
         val cutoff = System.currentTimeMillis() - olderThanMs
         root.listFiles().orEmpty()
             .filter { !File(it, SESSION_FILE).exists() && it.lastModified() < cutoff }
-            .forEach { it.deleteRecursively() }
+            .forEach { dir ->
+                synchronized(writeLock) { dir.deleteRecursively() }
+                sessionCache.remove(File(dir, SESSION_FILE).absolutePath)
+            }
     }
 
     /** Bytes used by the saved videos, and by everything else kept for each session. */
@@ -85,7 +113,7 @@ class SessionRepository(context: Context) {
         var count = 0
         var freed = 0L
         list().filter { it.createdAt < cutoffMs }.forEach { session ->
-            val video = videoFile(session.id)
+            val video = existingVideoFile(session.id)
             if (video.exists()) {
                 freed += video.length()
                 if (video.delete()) count++
@@ -95,7 +123,7 @@ class SessionRepository(context: Context) {
     }
 
     /** Whether this session still has its video. Results remain after the video is removed. */
-    fun hasVideo(id: String): Boolean = videoFile(id).exists()
+    fun hasVideo(id: String): Boolean = existingVideoFile(id).exists()
 
     fun hasPose(id: String): Boolean = File(File(root, id), POSE_FILE).exists()
 
@@ -110,11 +138,7 @@ class SessionRepository(context: Context) {
     }
 
     fun saveRun(run: WholeRun) {
-        runsRoot.mkdirs()
-        // Written to a temporary file first so a run in progress is never left half-written.
-        val temp = File(runsRoot, "${run.id}.tmp")
-        temp.writeText(json.encodeToString(run))
-        temp.renameTo(File(runsRoot, "${run.id}.json"))
+        writeSafely(File(runsRoot, "${run.id}.json")) { it.writeText(json.encodeToString(run)) }
     }
 
     fun getRun(id: String): WholeRun? {
@@ -185,7 +209,14 @@ class SessionRepository(context: Context) {
 
     private fun dir(id: String) = File(root, id).apply { mkdirs() }
 
-    private companion object {
+    /** A parsed session with the file's modified time and size when it was read. */
+    private class CachedSession(val modified: Long, val length: Long, val session: Session)
+
+    internal companion object {
+        /** Shared by every instance, keyed by absolute path, so reopening screens doesn't reparse every file. */
+        private val sessionCache = ConcurrentHashMap<String, CachedSession>()
+        private val writeLock = Any()
+
         const val SESSION_FILE = "session.json"
         const val CAPTURE_FILE = "capture.json"
         const val POSE_FILE = "pose.bin"

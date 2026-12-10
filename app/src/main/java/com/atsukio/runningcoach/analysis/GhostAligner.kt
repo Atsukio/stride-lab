@@ -18,6 +18,13 @@ class GhostAligner private constructor(
     private val currentLegPx: Double,
     private val previousLegPx: Double,
     private val mirror: Boolean,
+    /** Which foot each landing was, when known (front and rear clips); null side-on. */
+    private val currentLeft: List<Boolean>?,
+    private val previousLeft: List<Boolean>?,
+    /** The earlier clip's first stride used, so its first landing is the same foot as the current clip's. */
+    private val offset: Int,
+    /** An even number of earlier strides to cycle through, so looping never swaps left and right. */
+    private val cycle: Int,
 ) {
     /** The earlier pose for [frame] of the current clip, in the current clip's normalised coordinates. */
     fun frameAt(frame: Int): FramePose? {
@@ -31,7 +38,12 @@ class GhostAligner private constructor(
         val phase = (frame - currentContacts[i]).toDouble() / span
 
         // The same step in the earlier clip, cycling through its strides.
-        val j = i % (previousContacts.size - 1)
+        var j = offset + i % cycle
+        // A missed landing in either clip breaks strict alternation, so match the foot itself when it is known.
+        if (currentLeft != null && previousLeft != null && previousLeft[j] != currentLeft[i]) {
+            j = if (j + 1 < previousContacts.size - 1) j + 1 else j - 1
+            if (j < 0) return null
+        }
         val prevSpan = previousContacts[j + 1] - previousContacts[j]
         val prevFrame = (previousContacts[j] + phase * prevSpan).roundToInt()
         val prev = previous.frames.getOrNull(prevFrame) ?: return null
@@ -51,19 +63,40 @@ class GhostAligner private constructor(
     }
 
     companion object {
-        /** Null when either clip has too few landings or no readable body to compare. */
+        /**
+         * Null when either clip has too few landings or no readable body to compare. [allowMirror] should be false
+         * off the side view, where the runner faces the camera or away and which way they face can't be read from
+         * the nose. [currentLeft] and [previousLeft] say which foot each landing was (front and rear clips), so a
+         * left stance is drawn against a left stance.
+         */
         fun create(
             current: PoseTrack,
             currentContacts: List<Int>,
             previous: PoseTrack,
             previousContacts: List<Int>,
+            allowMirror: Boolean = true,
+            currentLeft: List<Boolean>? = null,
+            previousLeft: List<Boolean>? = null,
         ): GhostAligner? {
             if (currentContacts.size < 3 || previousContacts.size < 3) return null
+            // Side lists that don't match their landings are ignored rather than trusted.
+            var curSides = currentLeft?.takeIf { it.size == currentContacts.size }
+            var prevSides = previousLeft?.takeIf { it.size == previousContacts.size }
+            if (curSides == null || prevSides == null) {
+                curSides = null
+                prevSides = null
+            }
+            val offset = if (curSides != null && prevSides != null && curSides.first() != prevSides.first()) 1 else 0
+            val cycle = ((previousContacts.size - 1 - offset) / 2) * 2
+            if (cycle < 2) return null
             val currentLeg = legPx(current) ?: return null
             val previousLeg = legPx(previous) ?: return null
             // Mirror the earlier clip if the runner faced the other way on the treadmill.
-            val mirror = facing(current) * facing(previous) < 0
-            return GhostAligner(current, currentContacts, previous, previousContacts, currentLeg, previousLeg, mirror)
+            val mirror = allowMirror && facing(current) * facing(previous) < 0
+            return GhostAligner(
+                current, currentContacts, previous, previousContacts, currentLeg, previousLeg, mirror,
+                curSides, prevSides, offset, cycle,
+            )
         }
 
         private fun hip(pose: FramePose, width: Int, height: Int): Pair<Double, Double>? {

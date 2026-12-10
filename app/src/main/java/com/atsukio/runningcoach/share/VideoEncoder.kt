@@ -24,7 +24,13 @@ internal class VideoEncoder(
     val height = height and 1.inv()
 
     private val codec = MediaCodec.createEncoderByType(MIME)
-    private val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    // A constructor that throws never reaches the caller's close(), so each step releases what came before.
+    private val muxer = try {
+        MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    } catch (t: Throwable) {
+        runCatching { codec.release() }
+        throw t
+    }
     private val info = MediaCodec.BufferInfo()
     private val pixels = IntArray(this.width * this.height)
     private var track = -1
@@ -32,18 +38,25 @@ internal class VideoEncoder(
     private var codecStarted = false
 
     init {
-        val rate = fps.roundToInt().coerceIn(1, 120)
-        val format = MediaFormat.createVideoFormat(MIME, this.width, this.height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, (this@VideoEncoder.width.toLong() * this@VideoEncoder.height * rate / 12).coerceIn(1_500_000L, 12_000_000L).toInt())
-            setInteger(MediaFormat.KEY_FRAME_RATE, rate)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        try {
+            val rate = fps.roundToInt().coerceIn(1, 120)
+            val format = MediaFormat.createVideoFormat(MIME, this.width, this.height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                setInteger(MediaFormat.KEY_BIT_RATE, (this@VideoEncoder.width.toLong() * this@VideoEncoder.height * rate / 12).coerceIn(1_500_000L, 12_000_000L).toInt())
+                setInteger(MediaFormat.KEY_FRAME_RATE, rate)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+            codecStarted = true
+        } catch (t: Throwable) {
+            // Some vendor encoders refuse the size or colour keys; free the hardware codec now.
+            runCatching { codec.release() }
+            runCatching { muxer.release() }
+            throw t
         }
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-        codecStarted = true
     }
 
     /** Adds [bitmap] (at least this encoder's size; extra edge pixels are cropped) at [timestampUs]. */
@@ -110,10 +123,13 @@ internal class VideoEncoder(
     }
 
     override fun close() {
-        if (codecStarted) runCatching { codec.stop() }
-        codec.release()
-        if (muxing) runCatching { muxer.stop() }
-        muxer.release()
+        try {
+            if (codecStarted) runCatching { codec.stop() }
+            codec.release()
+        } finally {
+            if (muxing) runCatching { muxer.stop() }
+            muxer.release()
+        }
     }
 
     private companion object {

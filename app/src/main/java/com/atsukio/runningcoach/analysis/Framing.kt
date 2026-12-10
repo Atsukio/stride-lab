@@ -9,9 +9,11 @@ data class FramingAdvice(val message: String, val good: Boolean)
 /**
  * Checks the things that most affect accuracy, most important first: the whole body in view, side-on or
  * square on (from behind or in front), big enough, roughly centred, and enough light. [brightness] is the frame's mean grey level, 0–255.
+ * [aspect] is the frame's width over its height: poses are normalised, so the shoulder spread needs it to be
+ * compared with the trunk in the same units the analyser uses (pixels).
  */
 object Framing {
-    fun check(pose: FramePose?, brightness: Int?): FramingAdvice {
+    fun check(pose: FramePose?, brightness: Int?, aspect: Float = 1f): FramingAdvice {
         if (brightness != null && brightness < DARK) {
             return FramingAdvice("It's quite dark. More light keeps the camera at 60 fps and the tracking accurate.", false)
         }
@@ -29,7 +31,7 @@ object Framing {
         val shoulderY = (pose.y[Landmark.LEFT_SHOULDER] + pose.y[Landmark.RIGHT_SHOULDER]) / 2
         val torso = abs(hipY - shoulderY)
         // Side-on and square-on are both measured; in between, neither set of figures can be trusted.
-        val spread = if (torso > 0) shoulderSpread / torso else 0f
+        val spread = if (torso > 0) shoulderSpread * aspect / torso else 0f
         val squareOn = spread >= SQUARE_ON
         if (spread > FACING_CAMERA && !squareOn) {
             return FramingAdvice("You're at an angle. Turn side-on, or put the phone straight behind you.", false)

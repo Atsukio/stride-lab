@@ -191,10 +191,17 @@ internal class RetrieverFrameSource(
             // Frame counts in metadata can overshoot slightly; stop at the last readable frame.
             val bitmaps = runCatching { fetch(index, count) }.getOrNull()
             if (bitmaps.isNullOrEmpty()) break
-            for ((i, bitmap) in bitmaps.withIndex()) {
-                val input = prepare(bitmap)
-                if (input !== bitmap) bitmap.recycle()
-                emit(DecodedFrame(input, ((index + i) * 1_000_000.0 / info.playbackFps).toLong(), index + i))
+            var emitted = 0
+            try {
+                for ((i, bitmap) in bitmaps.withIndex()) {
+                    val input = prepare(bitmap)
+                    if (input !== bitmap) bitmap.recycle()
+                    emitted = i + 1
+                    emit(DecodedFrame(input, ((index + i) * 1_000_000.0 / info.playbackFps).toLong(), index + i))
+                }
+            } finally {
+                // If emit throws (cancellation), the rest of the batch would otherwise wait for GC.
+                for (j in emitted until bitmaps.size) bitmaps[j].recycle()
             }
             index += bitmaps.size
         }

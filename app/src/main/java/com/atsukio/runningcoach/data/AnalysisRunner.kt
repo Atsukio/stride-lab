@@ -14,6 +14,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,9 +72,25 @@ class AnalysisRunner private constructor(private val app: Application) {
     /** Stops the analysis and, for a new clip, deletes it. Re-analysing keeps the clip. */
     fun cancel(sessionId: String) {
         val task = _tasks.value[sessionId] ?: return
-        task.job?.cancel()
-        if (!task.reanalyse) repo.delete(sessionId)
         dismiss(sessionId)
+        // The save step can't be stopped part-way, so wait for it before deleting, or it recreates the folder.
+        scope.launch {
+            task.job?.cancelAndJoin()
+            if (!task.reanalyse) withContext(Dispatchers.IO) { repo.delete(sessionId) }
+        }
+    }
+
+    /**
+     * Deletes a clip, first stopping any analysis of it so a late save can't bring it back. Runs in the
+     * runner's scope, so it finishes even if the screen that asked has gone; join the job to wait for it.
+     */
+    fun delete(sessionId: String): Job {
+        val task = _tasks.value[sessionId]
+        if (task != null) dismiss(sessionId)
+        return scope.launch {
+            task?.job?.cancelAndJoin()
+            withContext(Dispatchers.IO) { repo.delete(sessionId) }
+        }
     }
 
     /**
@@ -93,7 +111,7 @@ class AnalysisRunner private constructor(private val app: Application) {
         try {
             var info: VideoInfo? = null
             var lastPercent = -1
-            val video = repo.videoFile(sessionId)
+            val video = repo.existingVideoFile(sessionId)
             GpuCheck.ensureChecked(app, video)
             val useGpu = GpuCheck.shouldUseGpu(app, CoachSettings(app).useGpu)
             // Live poses found on a GPU that has since failed the check aren't trusted.
@@ -115,22 +133,24 @@ class AnalysisRunner private constructor(private val app: Application) {
             // A height chosen for this clip beats the Settings one, so analysing again keeps it.
             val heightCm = existing?.takeIf { it.scaleEdited }?.runnerHeightCm ?: CoachSettings(app).runnerHeightCm
             val capture = withContext(Dispatchers.IO) {
+                // Cancelling doesn't interrupt this block, so check before each write.
+                ensureActive()
                 repo.savePose(sessionId, track)
                 val capture = repo.loadCaptureInfo(sessionId)
-                repo.save(
-                    SessionBuilder.build(
-                        id = sessionId,
-                        createdAt = existing?.createdAt ?: System.currentTimeMillis(),
-                        track = track,
-                        playbackFps = info?.playbackFps ?: track.fps,
-                        heightCm = heightCm,
-                        capture = capture,
-                        extractionNotes = extraction.notes,
-                        processingSec = (SystemClock.elapsedRealtime() - task.startedAtMs) / 1000.0,
-                        analysedLive = extraction.usedLive,
-                        scaleEdited = existing?.scaleEdited ?: false,
-                    ),
+                val session = SessionBuilder.build(
+                    id = sessionId,
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    track = track,
+                    playbackFps = info?.playbackFps ?: track.fps,
+                    heightCm = heightCm,
+                    capture = capture,
+                    extractionNotes = extraction.notes,
+                    processingSec = (SystemClock.elapsedRealtime() - task.startedAtMs) / 1000.0,
+                    analysedLive = extraction.usedLive,
+                    scaleEdited = existing?.scaleEdited ?: false,
                 )
+                ensureActive()
+                repo.save(session)
                 capture
             }
             task.mutableState.value = AnalysisState.Done(capture.runId, extraction.liveProblems)

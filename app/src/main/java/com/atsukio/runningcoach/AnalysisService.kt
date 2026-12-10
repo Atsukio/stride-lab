@@ -132,6 +132,15 @@ class AnalysisService : Service() {
     private fun foregroundType() =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
 
+    /**
+     * Android 15+ limits data-sync services to six hours a day and crashes the app if it doesn't stop soon after
+     * this call. Leave the foreground; the analysis itself belongs to [AnalysisRunner] and is not cancelled here.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()

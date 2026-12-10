@@ -401,7 +401,7 @@ fun CaptureScreen(
                         pulsing = true,
                     )
                     CapturePhase.Idle -> {
-                        val advice = livePreview?.let { Framing.check(it.pose, it.brightness) }
+                        val advice = livePreview?.let { Framing.check(it.pose, it.brightness, it.frameWidth.toFloat() / it.frameHeight.coerceAtLeast(1)) }
                         OverlayLabel(
                             advice?.message ?: "Side-on or from behind · whole body · hip height",
                             dot = when (advice?.good) {

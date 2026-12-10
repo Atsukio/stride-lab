@@ -7,6 +7,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Keeps the stack trace of the last crashes in app-private storage. Nothing is sent anywhere: the person
@@ -15,9 +16,12 @@ import java.util.Locale
 object CrashLog {
     private const val FILE = "crash.log"
     private const val MAX_BYTES = 100_000L
+    private val installed = AtomicBoolean(false)
 
     /** Records uncaught crashes, then lets the usual handler finish the crash. Call once, at start-up. */
     fun install(context: Context) {
+        // The activity is recreated on rotation; wrapping the handler again would log one crash several times.
+        if (!installed.compareAndSet(false, true)) return
         val app = context.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->

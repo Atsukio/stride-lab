@@ -66,6 +66,7 @@ import com.atsukio.runningcoach.analysis.PersonalBests
 import com.atsukio.runningcoach.analysis.PoseCleaner
 import com.atsukio.runningcoach.analysis.PoseTrack
 import com.atsukio.runningcoach.analysis.measurementKey
+import com.atsukio.runningcoach.data.AnalysisRunner
 import com.atsukio.runningcoach.data.CoachSettings
 import com.atsukio.runningcoach.data.Session
 import com.atsukio.runningcoach.data.SessionRepository
@@ -73,6 +74,7 @@ import com.atsukio.runningcoach.data.remeasureIfOutdated
 import com.atsukio.runningcoach.share.ResultSharer
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -101,6 +103,8 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
     var sharing by remember { mutableStateOf(false) }
     // How far the shared video has got, 0..1, while one is being drawn.
     var shareProgress by remember { mutableStateOf<Float?>(null) }
+    // The share being prepared, so Cancel can stop a slow skeleton video.
+    var shareJob by remember { mutableStateOf<Job?>(null) }
     // -1 until the person steps through landings: then the middle one shows.
     var landingIndex by rememberSaveable { mutableIntStateOf(-1) }
     val scope = rememberCoroutineScope()
@@ -126,7 +130,13 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
                 val here = session.metrics?.contactFrames
                 val there = prev.metrics?.contactFrames
                 if (cleaned != null && previousPose != null && here != null && there != null) {
-                    GhostAligner.create(cleaned, here, previousPose, there)
+                    GhostAligner.create(
+                        cleaned, here, previousPose, there,
+                        // Square-on, the nose sits over the hips, so the facing test is noise.
+                        allowMirror = view == CameraView.SIDE,
+                        currentLeft = session.metrics?.frontal?.leftContacts,
+                        previousLeft = prev.metrics?.frontal?.leftContacts,
+                    )
                 } else {
                     null
                 }
@@ -169,7 +179,7 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
         when {
             result != null -> ResultContent(
                 result,
-                repo.videoFile(id),
+                repo.existingVideoFile(id),
                 PaddingValues(top = padding.calculateTopPadding()),
                 landingIndex = shownLanding(result, landingIndex),
                 onLandingIndex = { landingIndex = it },
@@ -187,7 +197,7 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
 
     val shareData = data
     if (shareOpen && shareData != null) {
-        val video = repo.videoFile(id)
+        val video = repo.existingVideoFile(id)
         val landing = shownLanding(shareData, landingIndex)
         ShareDialog(
             landingNumber = landing.takeIf {
@@ -198,28 +208,33 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
             canOverlay = video.exists() && shareData.pose != null,
             busy = sharing,
             progress = shareProgress,
-            onDismiss = { if (!sharing) shareOpen = false },
+            onDismiss = { if (sharing) shareJob?.cancel() else shareOpen = false },
             onShare = { withLanding, withVideo, withOverlay, withReport ->
                 sharing = true
                 shareProgress = null
-                scope.launch {
-                    val session = shareData.session
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val feedback = Coach.review(session.metrics!!, session.speedKmh, shareData.previous)
-                            ResultSharer.prepare(
-                                context, session, feedback, shareData.pose, video,
-                                ResultSharer.Options(landing.takeIf { withLanding }, withVideo, withOverlay, withReport),
-                                onProgress = { shareProgress = it },
-                            )
+                shareJob = scope.launch {
+                    try {
+                        val session = shareData.session
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val feedback = Coach.review(session.metrics!!, session.speedKmh, shareData.previous)
+                                ResultSharer.prepare(
+                                    context, session, feedback, shareData.pose, video,
+                                    ResultSharer.Options(landing.takeIf { withLanding }, withVideo, withOverlay, withReport),
+                                    onProgress = { shareProgress = it },
+                                )
+                            }
                         }
+                        // withContext throws if the share was cancelled, so only a finished share gets here.
+                        result
+                            .onSuccess { context.startActivity(it) }
+                            .onFailure { Toast.makeText(context, "Couldn't prepare the share: ${it.message}", Toast.LENGTH_LONG).show() }
+                    } finally {
+                        sharing = false
+                        shareProgress = null
+                        shareOpen = false
+                        shareJob = null
                     }
-                    sharing = false
-                    shareProgress = null
-                    shareOpen = false
-                    result
-                        .onSuccess { context.startActivity(it) }
-                        .onFailure { Toast.makeText(context, "Couldn't prepare the share: ${it.message}", Toast.LENGTH_LONG).show() }
                 }
             },
         )
@@ -232,9 +247,13 @@ fun ResultScreen(id: String, onBack: () -> Unit, onReanalyse: () -> Unit, onComp
             text = { Text("The video and results will be removed from this phone.") },
             confirmButton = {
                 TextButton(onClick = {
-                    repo.delete(id)
                     confirmDelete = false
-                    onBack()
+                    // Through the runner, so an "Analyse again" still running can't save the clip back.
+                    val deleting = AnalysisRunner.get(context).delete(id)
+                    scope.launch {
+                        deleting.join()
+                        onBack()
+                    }
                 }) { Text("Delete") }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
@@ -264,7 +283,8 @@ private fun ShareDialog(
     var withOverlay by rememberSaveable { mutableStateOf(false) }
     var withReport by rememberSaveable { mutableStateOf(false) }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        // Only the Cancel button stops a share in progress, so a stray tap outside doesn't lose a long export.
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("Share your results") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -312,7 +332,7 @@ private fun ShareDialog(
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("Share")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 
