@@ -137,6 +137,13 @@ app/src/main/java/com/atsukio/runningcoach/
 - Session files are written to a `.tmp` and renamed (`SessionRepository.writeSafely`); keep new writers on it.
 - "Analyse again" must call `AnalysisRunner.forgetFinished` first, or a finished task left in the runner returns at once.
 - The emulator's `settings.xml` (guide seen) doesn't survive a cold boot with `-no-snapshot-save`; write it again.
+- `SessionRepository` caches parsed sessions process-wide (keyed by path, modified time and size). Write and delete
+  only through its methods so the cache is cleared. Use `existingVideoFile(id)` to read a video; `videoFile(id)`
+  creates the folder and is only for recording or import, or a deleted clip's folder comes back.
+- Delete a clip through `AnalysisRunner.delete(id)`, not `repo.delete`: it cancels and joins any analysis first, or a
+  late save brings the clip back.
+- Overlay export and replay map player or file time to pose frames by timestamp (`OverlayVideoExporter.poseIndexAt`,
+  `frameAt` in `ui/VideoReplay.kt`, tested in `FrameMathTest`), never by a frame's position in the file.
 
 ## Keeping sessions small
 
@@ -183,6 +190,9 @@ figures. It lives in `ui/Theme.kt` (colours, typography, shapes, `Appearance` se
 - When the user approves a list ("action on all the things you think is good"), do them all, then verify once.
 - When finished, report what you verified (tests, lint count, builds, device or emulator) and what you couldn't.
 - Offer to install on the Pixel after a user-visible change, since the user tests on real treadmill runs.
+- **Sub-agent models:** set the model per stage, cheapest that fits. Haiku for mechanical sweeps (call sites,
+  checking a fix landed everywhere), Sonnet for first-pass review and routine changes, Opus only for adversarial
+  verification and tricky concurrency or measurement fixes.
 
 ### Idea backlog (not started)
 
