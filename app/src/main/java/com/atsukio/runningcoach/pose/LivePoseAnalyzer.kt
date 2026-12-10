@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.ConcurrentHashMap
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
@@ -107,15 +108,22 @@ class LivePoseAnalyzer(
     override fun analyze(image: ImageProxy) {
         try {
             val timeNs = image.imageInfo.timestamp
-            val upright = upright(image.toBitmap(), image.imageInfo.rotationDegrees)
-            val thumb = Thumbnails.of(upright, timeNs)
+            val rotation = image.imageInfo.rotationDegrees
+            // Read straight from the camera buffer: making full pictures of all 60 frames a second, as this
+            // once did, was more than the phone could keep up with beside recording.
+            val plane = image.planes[0]
+            val thumb = Thumbnails.ofRgba(plane.buffer, plane.rowStride, plane.pixelStride, image.width, image.height, rotation, timeNs)
+            val scale = min(1f, MAX_SIDE.toFloat() / max(image.width, image.height))
+            val scaledWidth = (image.width * scale).roundToInt()
+            val scaledHeight = (image.height * scale).roundToInt()
+            val sideways = rotation == 90 || rotation == 270
             val gen: Int
             val active: Boolean
             val previewDue: Boolean
             synchronized(lock) {
                 lastFrameNs = timeNs
-                frameWidth = upright.width
-                frameHeight = upright.height
+                frameWidth = if (sideways) scaledHeight else scaledWidth
+                frameHeight = if (sideways) scaledWidth else scaledHeight
                 thumbs.addLast(thumb)
                 if (!recording) trim()
                 while (thumbs.size > MAX_THUMBS) thumbs.removeFirst()
@@ -126,9 +134,11 @@ class LivePoseAnalyzer(
                 if (previewDue) lastPreviewNs = timeNs
             }
             val brightness = thumb.gray.sumOf { it.toInt() and 0xff } / max(1, thumb.gray.size)
-            val handedOver = (active || previewDue) &&
-                workers.any { it.tryDetect(upright, timeNs, gen, brightness) }
-            if (!handedOver) upright.recycle()
+            // Only a frame a free detector will take becomes a full picture.
+            if ((active || previewDue) && workers.any { it.isFree() }) {
+                val upright = upright(image.toBitmap(), rotation)
+                if (!workers.any { it.tryDetect(upright, timeNs, gen, brightness) }) upright.recycle()
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Live frame failed", e)
         } finally {
@@ -165,6 +175,8 @@ class LivePoseAnalyzer(
                 busy.set(false)
             }
         }
+
+        fun isFree() = landmarker != null && !busy.get()
 
         fun tryDetect(bitmap: Bitmap, timeNs: Long, gen: Int, brightness: Int): Boolean {
             if (landmarker == null) return false
@@ -226,22 +238,67 @@ class LivePoseAnalyzer(
     }
 }
 
-/** Tiny greyscale copies of frames, for matching live frames to video frames. */
+/**
+ * Tiny greyscale copies of frames, for matching live frames to video frames. Each thumbnail pixel averages a
+ * small grid of samples over its patch, so a 1280 px camera frame and a 720 px video frame give the same
+ * thumbnail without either being scaled first.
+ */
 internal object Thumbnails {
     private const val LONG_SIDE = 64
+    private const val GRID = 4
 
     fun of(bitmap: Bitmap, timeNs: Long): LiveAlignment.Thumb {
-        val scale = LONG_SIDE.toFloat() / max(bitmap.width, bitmap.height)
-        val w = max(1, (bitmap.width * scale).roundToInt())
-        val h = max(1, (bitmap.height * scale).roundToInt())
-        val small = Bitmap.createScaledBitmap(bitmap, w, h, true)
-        val pixels = IntArray(w * h)
-        small.getPixels(pixels, 0, w, 0, 0, w, h)
-        if (small !== bitmap) small.recycle()
-        val gray = ByteArray(w * h) { i ->
-            val p = pixels[i]
-            (((p shr 16 and 0xff) * 77 + (p shr 8 and 0xff) * 150 + (p and 0xff) * 29) shr 8).toByte()
+        val w = bitmap.width
+        val pixels = IntArray(w * bitmap.height)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, bitmap.height)
+        return of(w, bitmap.height, 0, timeNs) { x, y ->
+            val p = pixels[y * w + x]
+            grey(p shr 16 and 0xff, p shr 8 and 0xff, p and 0xff)
+        }
+    }
+
+    /** From an RGBA_8888 camera plane, [rotation] degrees clockwise from upright. */
+    fun ofRgba(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, width: Int, height: Int, rotation: Int, timeNs: Long) =
+        of(width, height, rotation, timeNs) { x, y ->
+            val i = y * rowStride + x * pixelStride
+            grey(buffer.get(i).toInt() and 0xff, buffer.get(i + 1).toInt() and 0xff, buffer.get(i + 2).toInt() and 0xff)
+        }
+
+    /** [width] by [height] is the frame as stored; the thumbnail is turned [rotation] degrees clockwise to upright. */
+    fun of(width: Int, height: Int, rotation: Int, timeNs: Long, grey: (x: Int, y: Int) -> Int): LiveAlignment.Thumb {
+        val scale = LONG_SIDE.toFloat() / max(width, height)
+        val sw = max(1, (width * scale).roundToInt())
+        val sh = max(1, (height * scale).roundToInt())
+        val small = IntArray(sw * sh)
+        for (ty in 0 until sh) {
+            for (tx in 0 until sw) {
+                var sum = 0
+                for (gy in 0 until GRID) {
+                    val y = min(height - 1, ((ty + (gy + 0.5f) / GRID) * height / sh).toInt())
+                    for (gx in 0 until GRID) {
+                        sum += grey(min(width - 1, ((tx + (gx + 0.5f) / GRID) * width / sw).toInt()), y)
+                    }
+                }
+                small[ty * sw + tx] = sum / (GRID * GRID)
+            }
+        }
+        val sideways = rotation == 90 || rotation == 270
+        val w = if (sideways) sh else sw
+        val h = if (sideways) sw else sh
+        val gray = ByteArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val source = when (rotation) {
+                    90 -> (sh - 1 - x) * sw + y
+                    180 -> (sh - 1 - y) * sw + (sw - 1 - x)
+                    270 -> x * sw + (sw - 1 - y)
+                    else -> y * sw + x
+                }
+                gray[y * w + x] = small[source].toByte()
+            }
         }
         return LiveAlignment.Thumb(timeNs, w, h, gray)
     }
+
+    private fun grey(r: Int, g: Int, b: Int) = (r * 77 + g * 150 + b * 29) shr 8
 }
