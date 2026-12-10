@@ -55,6 +55,42 @@ class PoseCleanerTest {
     }
 
     @Test
+    fun onlyShortFlickersAreKept() {
+        val labels = BooleanArray(40) { it in 5..7 || it == 12 || it in 20..39 }
+        val kept = PoseCleaner.flickers(labels, maxLength = 4)
+        // The two short runs are flickers; the long run from 20 is a stretch the detector is trusted with.
+        assertEquals((0 until 40).filter { it in 5..7 || it == 12 }, (0 until 40).filter { kept[it] })
+        // A flicker within a long swapped stretch is a flicker too.
+        val inside = BooleanArray(30) { it !in 10..11 }
+        assertEquals(listOf(10, 11), (0 until 30).filter { PoseCleaner.flickers(inside, 4)[it] })
+    }
+
+    @Test
+    fun legLabelsUndoAFlickerBurst() {
+        // Two feet passing each other at constant speed; the labels flicker for three frames just after they cross.
+        val n = 40
+        val names = intArrayOf(
+            Landmark.LEFT_HIP, Landmark.LEFT_KNEE, Landmark.LEFT_ANKLE, Landmark.LEFT_HEEL, Landmark.LEFT_FOOT_INDEX,
+            Landmark.RIGHT_HIP, Landmark.RIGHT_KNEE, Landmark.RIGHT_ANKLE, Landmark.RIGHT_HEEL, Landmark.RIGHT_FOOT_INDEX,
+        )
+        val xs = Array(Landmark.COUNT) { DoubleArray(n) }
+        val ys = Array(Landmark.COUNT) { DoubleArray(n) }
+        for (f in 0 until n) for ((j, i) in names.withIndex()) {
+            val left = j < 5
+            xs[i][f] = if (left) 100.0 + 6 * f else 340.0 - 6 * f
+            ys[i][f] = 100.0 + 40 * (j % 5)
+        }
+        val burst = 22..24
+        for (f in burst) for (j in 0 until 5) {
+            val a = names[j]
+            val b = names[j + 5]
+            xs[a][f] = xs[b][f].also { xs[b][f] = xs[a][f] }
+        }
+        val swapped = PoseCleaner.legLabels(xs, ys, 0, n - 1, switchCost = 20.0)
+        assertEquals(burst.toList(), (0 until n).filter { swapped[it] })
+    }
+
+    @Test
     fun swappedLegsAreSwappedBack() {
         val swapped = (200..260) + (500..503)
         val track = corrupt { f, x, y ->
